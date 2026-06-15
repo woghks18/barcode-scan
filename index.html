@@ -4,7 +4,8 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <title>바코드 스캔 기록</title>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/html5-qrcode/2.3.8/html5-qrcode.min.js"></script>
+<!-- ZXing-C++ (WebAssembly) 기반 바코드 디텍터 — DataMatrix 지원 -->
+<script src="https://fastly.jsdelivr.net/npm/barcode-detector@3/dist/iife/ponyfill.min.js"></script>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
@@ -29,7 +30,6 @@
 
   .panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:14px}
 
-  /* status banner */
   #status{display:flex;align-items:center;gap:10px;padding:11px 13px;border-radius:11px;
     background:var(--panel-2);border:1px solid var(--line);margin-bottom:12px;min-height:48px;
     transition:background .18s,border-color .18s}
@@ -52,8 +52,27 @@
   .btn-cam{background:var(--panel-2);color:var(--text);border:1px solid var(--line);padding:0 16px;display:flex;align-items:center;gap:7px}
   .btn-cam.on{background:var(--green-dim);border-color:var(--green);color:var(--green)}
 
-  #reader{display:none;margin-bottom:10px;border-radius:11px;overflow:hidden;border:1px solid var(--line)}
+  /* 카메라 영역 */
+  #reader{display:none;margin-bottom:10px}
   #reader.show{display:block}
+  #camWrap{position:relative;border-radius:11px;overflow:hidden;border:1px solid var(--line);background:#000;transition:box-shadow .12s}
+  #camWrap.hit{box-shadow:0 0 0 3px var(--green) inset}
+  #vid{width:100%;display:block;max-height:62vh;object-fit:cover;transform-origin:center center}
+  #scanbox{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);
+    width:62%;aspect-ratio:1/1;border:2px solid rgba(255,255,255,.85);border-radius:10px;
+    box-shadow:0 0 0 2000px rgba(0,0,0,.28);pointer-events:none}
+  #scanbox::before,#scanbox::after{content:"";position:absolute;width:18px;height:18px;border:3px solid var(--green)}
+  #scanbox::before{left:-2px;top:-2px;border-right:none;border-bottom:none;border-radius:6px 0 0 0}
+  #scanbox::after{right:-2px;bottom:-2px;border-left:none;border-top:none;border-radius:0 0 6px 0}
+  #camHint{font-size:11.5px;color:var(--muted);line-height:1.5;margin-top:8px;text-align:center}
+
+  #camCtl{display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin-top:9px}
+  .cbtn{background:var(--panel-2);border:1px solid var(--line);color:var(--text);padding:9px 12px;font-size:12.5px;display:flex;align-items:center;gap:6px}
+  .cbtn.on{background:var(--green-dim);border-color:var(--green);color:var(--green)}
+  .cbtn.close{margin-left:auto;color:var(--muted)}
+  #zoomWrap{flex:1;min-width:130px;display:flex;align-items:center;gap:8px;background:var(--panel-2);border:1px solid var(--line);border-radius:11px;padding:7px 12px;font-size:12px;color:var(--muted)}
+  #zoom{flex:1;accent-color:var(--green)}
+
   .camMsg{background:var(--amber-dim);border:1px solid var(--amber);border-radius:11px;padding:14px 15px}
   .camMsg .h{display:flex;align-items:center;gap:8px;font-size:13px;font-weight:700;color:var(--amber)}
   .camMsg .d{font-size:12.5px;color:var(--text);line-height:1.55;margin-top:8px}
@@ -88,7 +107,6 @@
   .empty{text-align:center;padding:38px 18px;color:var(--muted)}
   .empty .big{font-size:30px;margin-bottom:10px;opacity:.6}
   .empty p{font-size:13px;line-height:1.5}
-
   .foot{text-align:center;color:var(--muted);font-size:11px;margin-top:16px;padding-bottom:8px}
 </style>
 </head>
@@ -98,7 +116,7 @@
       <span class="dot"></span>
       <div>
         <h1>바코드 스캔 기록</h1>
-        <div class="sub">스캔하면 시간과 함께 자동 저장됩니다</div>
+        <div class="sub">DataMatrix · QR · 일반 바코드 · 스캔 시 자동 저장</div>
       </div>
     </div>
   </header>
@@ -140,220 +158,288 @@
   <div class="foot">데이터는 이 기기에 저장됩니다 · 만든 도구</div>
 
 <script>
-/* ---------- 상태 ---------- */
-let records = [];                 // {id, code, t}
-let scanner = null, camOn = false;
-let lastCam = {code:"", t:0};     // 카메라 중복 연사 방지
+/* ===================== 상태 ===================== */
+let records = [];
 const STORE_KEY = "barcode_scans";
 const hasStore = typeof window.storage !== "undefined";
 
-/* ---------- 저장/불러오기 ---------- */
+let detector=null, fmtMode="mix";   // "mix" | "dm"(DataMatrix 전용)
+let stream=null, track=null, vid=null, dcanvas=null, dctx=null;
+let camOn=false, scanTimer=null, busy=false;
+let lastCam={code:"", t:0};
+let zoomCap=null, digitalZoom=1, torchCap=false, torchOn=false;
+
+/* ===================== 저장 ===================== */
 async function load(){
   if(!hasStore) return;
-  try{
-    const r = await window.storage.get(STORE_KEY);
-    if(r && r.value){ records = JSON.parse(r.value) || []; }
-  }catch(e){ records = []; }
+  try{ const r=await window.storage.get(STORE_KEY); if(r&&r.value) records=JSON.parse(r.value)||[]; }
+  catch(e){ records=[]; }
 }
 async function persist(){
   if(!hasStore) return;
   try{ await window.storage.set(STORE_KEY, JSON.stringify(records)); }catch(e){}
 }
 
-/* ---------- 시간 포맷 ---------- */
+/* ===================== 시간 ===================== */
 function fmt(ts){
-  const d = new Date(ts);
-  const p = n => String(n).padStart(2,"0");
-  const ap = d.getHours()<12 ? "오전" : "오후";
-  let h = d.getHours()%12; if(h===0) h=12;
+  const d=new Date(ts), p=n=>String(n).padStart(2,"0");
+  const ap=d.getHours()<12?"오전":"오후"; let h=d.getHours()%12; if(h===0)h=12;
   return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())} ${ap} ${p(h)}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }
 
-/* ---------- 스캔 추가 ---------- */
+/* ===================== 스캔 추가 ===================== */
 function countOf(code){ return records.filter(r=>r.code===code).length; }
-
 function addScan(code){
-  code = (code||"").trim();
-  if(!code) return;
-  const seen = countOf(code);
-  records.unshift({ id: Date.now()+"_"+Math.random().toString(36).slice(2,7), code, t: Date.now() });
-  persist();
-  render();
-  feedback(code, seen);
+  code=(code||"").trim(); if(!code) return;
+  const seen=countOf(code);
+  records.unshift({ id:Date.now()+"_"+Math.random().toString(36).slice(2,7), code, t:Date.now() });
+  persist(); render(); feedback(code, seen);
 }
-
-function feedback(code, prevCount){
-  const s = document.getElementById("status");
-  s.className = prevCount>0 ? "dup" : "ok";
-  s.innerHTML = prevCount>0
-    ? `<span class="ico">●</span><span class="txt">중복</span><span class="code mono">${esc(code)}</span><span class="badge">${prevCount+1}번째</span>`
+function feedback(code, prev){
+  const s=document.getElementById("status");
+  s.className = prev>0 ? "dup" : "ok";
+  s.innerHTML = prev>0
+    ? `<span class="ico">●</span><span class="txt">중복</span><span class="code mono">${esc(code)}</span><span class="badge">${prev+1}번째</span>`
     : `<span class="ico">✓</span><span class="txt">저장됨</span><span class="code mono">${esc(code)}</span>`;
-  beep(prevCount>0);
-  if(navigator.vibrate) navigator.vibrate(prevCount>0 ? [40,40,40] : 55);
+  beep(prev>0);
+  if(navigator.vibrate) navigator.vibrate(prev>0?[40,40,40]:55);
+  const w=document.getElementById("camWrap");
+  if(w){ w.classList.add("hit"); setTimeout(()=>w.classList.remove("hit"),180); }
   clearTimeout(feedback._t);
-  feedback._t = setTimeout(()=>{
-    s.className="idle";
-    s.innerHTML='<span class="ico">⌖</span><span class="txt">스캐너로 찍거나 직접 입력 후 Enter</span>';
-  }, 2600);
+  feedback._t=setTimeout(()=>{ s.className="idle";
+    s.innerHTML='<span class="ico">⌖</span><span class="txt">스캐너로 찍거나 직접 입력 후 Enter</span>'; },2600);
 }
-
-/* ---------- 소리 ---------- */
 let actx=null;
 function beep(dup){
   try{
-    actx = actx || new (window.AudioContext||window.webkitAudioContext)();
-    const o=actx.createOscillator(), g=actx.createGain();
-    o.connect(g); g.connect(actx.destination);
-    o.type="square"; o.frequency.value = dup?440:880;
+    actx=actx||new (window.AudioContext||window.webkitAudioContext)();
+    if(actx.state==="suspended") actx.resume();
+    const o=actx.createOscillator(),g=actx.createGain();
+    o.connect(g);g.connect(actx.destination);
+    o.type="square";o.frequency.value=dup?440:880;
     g.gain.setValueAtTime(.0001,actx.currentTime);
     g.gain.exponentialRampToValueAtTime(.18,actx.currentTime+.01);
     g.gain.exponentialRampToValueAtTime(.0001,actx.currentTime+.12);
-    o.start(); o.stop(actx.currentTime+.13);
+    o.start();o.stop(actx.currentTime+.13);
   }catch(e){}
 }
 
-/* ---------- 수동/엔터 입력 ---------- */
+/* ===================== 수동 입력 ===================== */
 function addManual(){
   const el=document.getElementById("entry");
   if(el.value.trim()){ addScan(el.value); el.value=""; }
   el.focus();
 }
-document.getElementById("entry").addEventListener("keydown", e=>{
-  if(e.key==="Enter"){ e.preventDefault(); addManual(); }
-});
+document.getElementById("entry").addEventListener("keydown",e=>{ if(e.key==="Enter"){ e.preventDefault(); addManual(); }});
 
-/* ---------- 카메라 ---------- */
-function camMsg(head, detail){
+/* ===================== 카메라 메시지 ===================== */
+function camMsg(head,detail){
   const box=document.getElementById("reader");
   box.classList.add("show");
   box.innerHTML=`<div class="camMsg"><div class="h">⚠ ${head}</div><div class="d">${detail}</div>
     <button class="x" onclick="closeCamMsg()">닫기</button></div>`;
 }
-function closeCamMsg(){
-  const box=document.getElementById("reader");
-  box.classList.remove("show"); box.innerHTML="";
+function closeCamMsg(){ const b=document.getElementById("reader"); b.classList.remove("show"); b.innerHTML=""; }
+
+/* ===================== 디텍터 ===================== */
+function buildDetector(){
+  const BD = window.BarcodeDetectionAPI && window.BarcodeDetectionAPI.BarcodeDetector;
+  if(!BD) return false;
+  const fmts = fmtMode==="dm"
+    ? ["data_matrix"]
+    : ["data_matrix","qr_code","code_128","code_39","ean_13","ean_8","itf","codabar"];
+  detector = new BD({ formats: fmts });
+  return true;
 }
+
+/* ===================== 카메라 시작/종료 ===================== */
 function toggleCam(){ camOn ? stopCam() : startCam(); }
-function startCam(){
-  // 1) 라이브러리 로드 확인
-  if(typeof Html5Qrcode==="undefined"){
-    camMsg("카메라 모듈을 불러오지 못했습니다",
-      "인터넷 연결이 차단된 환경일 수 있습니다. 핸디 스캐너 또는 직접 입력을 사용하세요.");
+
+async function startCam(){
+  if(!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){
+    camMsg("이 환경에서는 카메라를 쓸 수 없습니다",
+      "카메라는 보안 연결(https) 페이지에서만 작동합니다. github.io 주소를 <b>사파리/크롬에서 직접</b> 열어 주세요.");
     return;
   }
-  // 2) 카메라 API 사용 가능 여부 (보안 컨텍스트 필요)
-  if(!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){
-    camMsg("이 화면에서는 카메라를 쓸 수 없습니다",
-      "채팅에 보이는 <b>미리보기 창은 카메라 접근이 차단</b>되어 있습니다.<br>" +
-      "카메라로 찍으려면 파일을 받아 <b>휴대폰·PC 브라우저에서 직접 열어</b> 주세요.<br>" +
-      "현장에서는 <b>핸디 스캐너(입력창에 자동 입력)</b>를 그대로 쓰시면 됩니다.");
+  if(!window.BarcodeDetectionAPI){
+    camMsg("인식 엔진을 불러오지 못했습니다",
+      "인터넷 연결을 확인하고 새로고침해 주세요. (사내망에서 jsdelivr.net 접속이 막혀 있으면 LTE로 시도하세요.)");
     return;
   }
+  if(!detector) buildDetector();
+
   const box=document.getElementById("reader");
-  box.innerHTML="";
+  box.innerHTML=`
+    <div id="camWrap">
+      <video id="vid" playsinline muted></video>
+      <div id="scanbox"></div>
+    </div>
+    <div id="camCtl">
+      <button class="cbtn" id="torchBtn" onclick="toggleTorch()" style="display:none">🔦 조명</button>
+      <button class="cbtn" id="fmtBtn" onclick="toggleFmt()">${fmtMode==='dm'?'전체 코드':'DataMatrix 전용'}</button>
+      <button class="cbtn close" onclick="stopCam()">✕ 닫기</button>
+      <label id="zoomWrap" style="display:none">줌 <input id="zoom" type="range" min="1" max="5" step="0.1" value="1" oninput="onZoom(this.value)"></label>
+    </div>
+    <div id="camHint">엔진 준비 중…</div>`;
   box.classList.add("show");
-  scanner = new Html5Qrcode("reader");
-  scanner.start(
-    {facingMode:"environment"},
-    {fps:10, qrbox:(w,h)=>({width:Math.min(w*.8,320),height:Math.min(h*.5,160)})},
-    txt=>{
-      const now=Date.now();
-      if(txt===lastCam.code && now-lastCam.t<2000) return; // 연사 방지
-      lastCam={code:txt,t:now};
-      addScan(txt);
-    },
-    ()=>{}
-  ).then(()=>{
-    camOn=true;
-    document.getElementById("camBtn").classList.add("on");
-    document.getElementById("camLbl").textContent="끄기";
-  }).catch(err=>{
+  vid=document.getElementById("vid");
+
+  try{
+    stream=await navigator.mediaDevices.getUserMedia({
+      audio:false,
+      video:{ facingMode:{ideal:"environment"}, width:{ideal:1920}, height:{ideal:1080} }
+    });
+  }catch(err){
     const d=String(err); let msg;
-    if(/NotAllowed|Permission|denied/i.test(d))
-      msg="카메라 권한이 거부되었습니다. 브라우저 주소창의 카메라 아이콘에서 '허용'으로 바꿔 주세요.";
-    else if(/NotFound|no camera|Devices/i.test(d))
-      msg="사용 가능한 카메라를 찾지 못했습니다.";
-    else if(/NotReadable|in use|track start/i.test(d))
-      msg="다른 앱이 카메라를 사용 중입니다. 그 앱을 끄고 다시 시도하세요.";
-    else if(/secure|https/i.test(d))
-      msg="카메라는 보안 연결(https)에서만 작동합니다. 파일을 브라우저에서 직접 열어 주세요.";
+    if(/NotAllowed|Permission|denied/i.test(d)) msg="카메라 권한이 거부되었습니다. 주소창 왼쪽 자물쇠/카메라 아이콘에서 '허용'으로 바꿔 주세요.";
+    else if(/NotFound|Devices/i.test(d)) msg="사용 가능한 카메라를 찾지 못했습니다.";
+    else if(/NotReadable|in use/i.test(d)) msg="다른 앱이 카메라를 사용 중입니다. 끄고 다시 시도하세요.";
     else msg=d;
     camMsg("카메라를 켤 수 없습니다", msg);
-  });
+    return;
+  }
+
+  vid.srcObject=stream;
+  vid.setAttribute("playsinline","");
+  await vid.play().catch(()=>{});
+  track=stream.getVideoTracks()[0];
+
+  // 연속 초점 시도
+  try{ await track.applyConstraints({ advanced:[{ focusMode:"continuous" }] }); }catch(e){}
+
+  // 줌/조명 지원 확인
+  try{
+    const caps=track.getCapabilities ? track.getCapabilities() : {};
+    if(caps.zoom){
+      zoomCap=caps.zoom;
+      const z=document.getElementById("zoom");
+      z.min=caps.zoom.min; z.max=caps.zoom.max; z.step=caps.zoom.step||0.1;
+      z.value=track.getSettings().zoom||caps.zoom.min;
+      document.getElementById("zoomWrap").style.display="flex";
+    }else{
+      // 네이티브 줌 미지원 → 디지털 줌 슬라이더 노출
+      document.getElementById("zoomWrap").style.display="flex";
+    }
+    if(caps.torch){ torchCap=true; document.getElementById("torchBtn").style.display="flex"; }
+  }catch(e){}
+
+  // 검출용 캔버스
+  dcanvas=document.createElement("canvas");
+  dctx=dcanvas.getContext("2d",{willReadFrequently:true});
+
+  camOn=true;
+  document.getElementById("camBtn").classList.add("on");
+  document.getElementById("camLbl").textContent="끄기";
+  document.getElementById("camHint").textContent="코드를 가운데 박스에 꽉 차게, 8~15cm 거리에서 비추세요. 흐리면 줌·조명을 쓰세요.";
+  busy=false; loop();
 }
+
 function stopCam(){
-  if(scanner){ scanner.stop().then(()=>scanner.clear()).catch(()=>{}); }
-  camOn=false;
-  document.getElementById("reader").classList.remove("show");
+  camOn=false; clearTimeout(scanTimer);
+  if(track){ try{ track.stop(); }catch(e){} }
+  if(stream){ stream.getTracks().forEach(t=>{try{t.stop()}catch(e){}}); }
+  stream=track=null; torchOn=false; digitalZoom=1;
+  const b=document.getElementById("reader"); b.classList.remove("show"); b.innerHTML="";
   document.getElementById("camBtn").classList.remove("on");
   document.getElementById("camLbl").textContent="카메라";
 }
 
-/* ---------- 삭제 ---------- */
-function delOne(id){
-  records = records.filter(r=>r.id!==id);
-  persist(); render();
-}
-function clearAll(){
-  if(!records.length) return;
-  if(confirm("스캔 내역을 모두 삭제할까요? 되돌릴 수 없습니다.")){
-    records=[]; persist(); render();
+/* ===================== 검출 루프 ===================== */
+async function loop(){
+  if(!camOn) return;
+  if(vid && vid.readyState>=2 && !busy){
+    busy=true;
+    try{
+      const vw=vid.videoWidth, vh=vid.videoHeight;
+      if(vw && vh){
+        // 디지털 줌이면 가운데를 잘라서 확대(모듈당 픽셀 수↑ → 인식률↑)
+        const z=Math.max(1,digitalZoom);
+        const sw=vw/z, sh=vh/z, sx=(vw-sw)/2, sy=(vh-sh)/2;
+        const cap=1600, scale=Math.min(1, cap/Math.max(sw,sh));
+        dcanvas.width=Math.round(sw*scale); dcanvas.height=Math.round(sh*scale);
+        dctx.drawImage(vid, sx,sy,sw,sh, 0,0,dcanvas.width,dcanvas.height);
+        const codes=await detector.detect(dcanvas);
+        if(codes && codes.length){
+          const val=codes[0].rawValue;
+          const now=Date.now();
+          if(!(val===lastCam.code && now-lastCam.t<1800)){
+            lastCam={code:val,t:now};
+            addScan(val);
+          }
+        }
+      }
+    }catch(e){}
+    busy=false;
   }
+  scanTimer=setTimeout(loop,110);
 }
 
-/* ---------- CSV ---------- */
+/* ===================== 줌 / 조명 / 포맷 ===================== */
+async function onZoom(v){
+  v=parseFloat(v);
+  if(zoomCap && track){
+    try{ await track.applyConstraints({ advanced:[{ zoom:v }] }); digitalZoom=1; return; }catch(e){}
+  }
+  digitalZoom=v;
+  if(vid) vid.style.transform=`scale(${v})`;
+}
+async function toggleTorch(){
+  if(!torchCap||!track) return;
+  torchOn=!torchOn;
+  try{ await track.applyConstraints({ advanced:[{ torch:torchOn }] });
+    document.getElementById("torchBtn").classList.toggle("on",torchOn);
+  }catch(e){ torchOn=!torchOn; }
+}
+function toggleFmt(){
+  fmtMode = fmtMode==="dm" ? "mix" : "dm";
+  buildDetector();
+  const b=document.getElementById("fmtBtn");
+  if(b){ b.textContent = fmtMode==="dm" ? "전체 코드" : "DataMatrix 전용";
+    b.classList.toggle("on", fmtMode==="dm"); }
+}
+
+/* ===================== 삭제 / CSV ===================== */
+function delOne(id){ records=records.filter(r=>r.id!==id); persist(); render(); }
+function clearAll(){
+  if(!records.length) return;
+  if(confirm("스캔 내역을 모두 삭제할까요? 되돌릴 수 없습니다.")){ records=[]; persist(); render(); }
+}
 function exportCSV(){
   if(!records.length) return;
   const rows=[["번호","바코드","스캔시간"]];
-  // 오래된 순으로 내보내기
-  [...records].reverse().forEach((r,i)=>rows.push([i+1, r.code, fmt(r.t)]));
-  const csv = rows.map(r=>r.map(c=>{
-    const s=String(c).replace(/"/g,'""');
-    return /[",\n]/.test(s) ? `"${s}"` : s;
-  }).join(",")).join("\r\n");
-  const blob = new Blob(["\uFEFF"+csv], {type:"text/csv;charset=utf-8;"}); // BOM = 엑셀 한글깨짐 방지
-  const a=document.createElement("a");
-  const d=new Date(), p=n=>String(n).padStart(2,"0");
+  [...records].reverse().forEach((r,i)=>rows.push([i+1,r.code,fmt(r.t)]));
+  const csv=rows.map(r=>r.map(c=>{const s=String(c).replace(/"/g,'""'); return /[",\n]/.test(s)?`"${s}"`:s;}).join(",")).join("\r\n");
+  const blob=new Blob(["\uFEFF"+csv],{type:"text/csv;charset=utf-8;"});
+  const a=document.createElement("a"), d=new Date(), p=n=>String(n).padStart(2,"0");
   a.href=URL.createObjectURL(blob);
   a.download=`바코드스캔_${d.getFullYear()}${p(d.getMonth()+1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}.csv`;
   a.click(); URL.revokeObjectURL(a.href);
 }
 
-/* ---------- 렌더 ---------- */
+/* ===================== 렌더 ===================== */
 function esc(s){ return String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c])); }
 function render(){
-  const total=records.length;
-  const uniq=new Set(records.map(r=>r.code)).size;
+  const total=records.length, uniq=new Set(records.map(r=>r.code)).size;
   document.getElementById("cTotal").textContent=total;
   document.getElementById("cUniq").textContent=uniq;
   document.getElementById("btnCsv").disabled=!total;
   document.getElementById("btnClr").disabled=!total;
-  document.getElementById("listCount").textContent = total ? `${total}건` : "";
-
+  document.getElementById("listCount").textContent= total ? `${total}건` : "";
   const box=document.getElementById("rows");
-  if(!total){
-    box.innerHTML=`<div class="empty"><div class="big">⌗</div><p>아직 스캔된 바코드가 없습니다.<br>스캐너로 찍거나 위에 직접 입력해 보세요.</p></div>`;
-    return;
-  }
-  const dupCount={};
-  box.innerHTML = records.map((r,i)=>{
+  if(!total){ box.innerHTML=`<div class="empty"><div class="big">⌗</div><p>아직 스캔된 바코드가 없습니다.<br>카메라로 찍거나 위에 직접 입력해 보세요.</p></div>`; return; }
+  box.innerHTML=records.map((r,i)=>{
     const c=countOf(r.code);
-    const dupBadge = c>1 ? `<span class="badge">×${c}</span>` : "";
-    return `<div class="row">
-      <div class="idx mono">${total-i}</div>
-      <div class="info">
-        <div class="bc mono">${esc(r.code)}</div>
-        <div class="meta"><span>${fmt(r.t)}</span>${dupBadge}</div>
-      </div>
-      <button class="del" onclick="delOne('${r.id}')" title="삭제">✕</button>
-    </div>`;
+    const dup=c>1?`<span class="badge">×${c}</span>`:"";
+    return `<div class="row"><div class="idx mono">${total-i}</div>
+      <div class="info"><div class="bc mono">${esc(r.code)}</div>
+      <div class="meta"><span>${fmt(r.t)}</span>${dup}</div></div>
+      <button class="del" onclick="delOne('${r.id}')" title="삭제">✕</button></div>`;
   }).join("");
 }
 
-/* ---------- 초기화 ---------- */
+/* ===================== 초기화 ===================== */
 (async()=>{ await load(); render(); document.getElementById("entry").focus(); })();
-// 다른 곳 눌러도 입력창 포커스 유지(핸디 스캐너 대비) — 버튼/카메라 영역 제외
-document.addEventListener("click", e=>{
+document.addEventListener("click",e=>{
   if(camOn) return;
   if(e.target.closest("button, #reader, input")) return;
   document.getElementById("entry").focus();
